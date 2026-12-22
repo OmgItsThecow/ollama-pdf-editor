@@ -11,8 +11,10 @@ import fitz  # PyMuPDF
 from pdf_editor import (
     Replacement,
     apply_replacements,
+    build_page_chunks,
     count_all_occurrences,
     count_occurrences,
+    extract_pdf_pages,
     extract_pdf_text,
     get_page_count,
     render_page_png,
@@ -88,6 +90,20 @@ class TestPdfEditor(unittest.TestCase):
         self.assertIn("Maria Lopez", new_text)
         self.assertNotIn("Carlos", new_text)
         self.assertNotIn("Juan Perez", new_text)
+
+    def test_extract_pdf_pages_and_build_chunks(self) -> None:
+        pages = extract_pdf_pages(self.input_pdf)
+        self.assertEqual(len(pages), 1)
+        self.assertIn("Página 1", pages[0])
+
+        chunks = build_page_chunks(["A" * 40, "B" * 40, "C" * 40], max_chars=90)
+        self.assertEqual(len(chunks), 2)
+        self.assertIn("A" * 40, chunks[0])
+        self.assertIn("B" * 40, chunks[0])
+        self.assertIn("C" * 40, chunks[1])
+
+        split_chunks = build_page_chunks(["X" * 250], max_chars=100)
+        self.assertGreater(len(split_chunks), 2)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,13 +43,64 @@ def list_ollama_models(host: str = "http://localhost:11434") -> list[str]:
     return models
 
 
+def extract_pdf_pages(pdf_path: str) -> list[str]:
+    """Extrae el texto de cada página del PDF como una lista de cadenas."""
+    with fitz.open(pdf_path) as doc:
+        return [
+            f"--- Página {idx} ---\n{page.get_text('text')}"
+            for idx, page in enumerate(doc, start=1)
+        ]
+
+
 def extract_pdf_text(pdf_path: str) -> str:
     """Extrae el texto completo de un archivo PDF."""
-    with fitz.open(pdf_path) as doc:
-        pages_text = []
-        for idx, page in enumerate(doc, start=1):
-            pages_text.append(f"--- Página {idx} ---\n{page.get_text('text')}")
-        return "\n\n".join(pages_text)
+    return "\n\n".join(extract_pdf_pages(pdf_path))
+
+
+def build_page_chunks(pages: list[str], max_chars: int = 6000) -> list[str]:
+    """Agrupa páginas en bloques de hasta max_chars caracteres.
+
+    Si una sola página excede max_chars, la divide en sub-bloques con
+    un pequeño solapamiento para no truncar información.
+    """
+    if max_chars <= 0:
+        raise ValueError("max_chars debe ser mayor que 0.")
+
+    chunks: list[str] = []
+    current_parts: list[str] = []
+    current_len = 0
+
+    for page_text in pages:
+        if not page_text.strip():
+            continue
+
+        if len(page_text) > max_chars:
+            if current_parts:
+                chunks.append("\n\n".join(current_parts))
+                current_parts = []
+                current_len = 0
+
+            overlap = min(200, max_chars // 10)
+            step = max(max_chars - overlap, 1)
+            for start in range(0, len(page_text), step):
+                piece = page_text[start : start + max_chars]
+                if piece.strip():
+                    chunks.append(piece)
+            continue
+
+        added_len = len(page_text) + (2 if current_parts else 0)
+        if current_parts and current_len + added_len > max_chars:
+            chunks.append("\n\n".join(current_parts))
+            current_parts = [page_text]
+            current_len = len(page_text)
+        else:
+            current_parts.append(page_text)
+            current_len += added_len
+
+    if current_parts:
+        chunks.append("\n\n".join(current_parts))
+
+    return chunks
 
 
 def count_occurrences(pdf_path: str, text: str) -> int:
@@ -92,57 +144,81 @@ def propose_replacements(
     instruction: str,
     model: str,
     host: str = "http://localhost:11434",
+    max_chars: int = 6000,
+    num_ctx: int = 4096,
+    on_progress: Callable[[int, int], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> list[Replacement]:
-    """Consulta a Ollama para obtener una lista de reemplazos exactos."""
-    pdf_text = extract_pdf_text(pdf_path)
+    """Consulta a Ollama por bloques de páginas para obtener reemplazos exactos."""
+    pages = extract_pdf_pages(pdf_path)
+    chunks = build_page_chunks(pages, max_chars=max_chars)
+    if not chunks:
+        return []
 
     system_prompt = (
         "Eres un asistente experto en edición precisa de documentos PDF. "
         "Tu única tarea es devolver un objeto JSON válido con los reemplazos exactos "
-        "que deben hacerse en el texto del PDF según la instrucción del usuario. "
+        "que deben hacerse en el fragmento del PDF según la instrucción del usuario. "
         "El campo 'buscar' debe coincidir EXACTAMENTE con una cadena que exista en el texto. "
+        "Si en este fragmento no hay nada que cambiar, devuelve {\"reemplazos\": []}. "
         "No incluyas explicaciones ni texto fuera del JSON. "
         'Formato requerido: {"reemplazos": [{"buscar": "texto exacto actual", "reemplazar": "texto nuevo"}]}'
     )
 
-    user_prompt = (
-        f"Texto del PDF:\n\"\"\"\n{pdf_text}\n\"\"\"\n\n"
-        f"Instrucción del usuario:\n{instruction}"
-    )
-
     client = ollama.Client(host=host)
-    response = client.chat(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        format="json",
-    )
-
-    content = response["message"]["content"]
-    try:
-        data: Any = json.loads(content)
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            f"Ollama devolvió una respuesta que no es JSON válido: {exc}"
-        ) from exc
-
-    if not isinstance(data, dict):
-        raise ValueError("La respuesta JSON de Ollama debe ser un objeto con la clave 'reemplazos'.")
-
-    raw_items = data.get("reemplazos", [])
-    if not isinstance(raw_items, list):
-        raise ValueError("La clave 'reemplazos' en la respuesta de Ollama debe ser una lista.")
-
+    seen: set[tuple[str, str]] = set()
     parsed_pairs: list[tuple[str, str]] = []
-    for item in raw_items:
-        if not isinstance(item, dict):
-            continue
-        buscar = str(item.get("buscar", "")).strip()
-        reemplazar = str(item.get("reemplazar", ""))
-        if buscar:
-            parsed_pairs.append((buscar, reemplazar))
+    total_chunks = len(chunks)
+
+    for idx, chunk_text in enumerate(chunks, start=1):
+        if should_cancel is not None and should_cancel():
+            break
+        if on_progress is not None:
+            on_progress(idx, total_chunks)
+
+        user_prompt = (
+            f"Fragmento del PDF ({idx}/{total_chunks}):\n\"\"\"\n{chunk_text}\n\"\"\"\n\n"
+            f"Instrucción del usuario:\n{instruction}"
+        )
+
+        response = client.chat(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            format="json",
+            options={"num_ctx": num_ctx},
+        )
+
+        content = response["message"]["content"]
+        try:
+            data: Any = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Ollama devolvió una respuesta que no es JSON válido en el bloque {idx}/{total_chunks}: {exc}"
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"La respuesta JSON de Ollama (bloque {idx}/{total_chunks}) debe ser un objeto con la clave 'reemplazos'."
+            )
+
+        raw_items = data.get("reemplazos", [])
+        if not isinstance(raw_items, list):
+            raise ValueError(
+                f"La clave 'reemplazos' en el bloque {idx}/{total_chunks} debe ser una lista."
+            )
+
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            buscar = str(item.get("buscar", "")).strip()
+            reemplazar = str(item.get("reemplazar", ""))
+            pair = (buscar, reemplazar)
+            if buscar and pair not in seen:
+                seen.add(pair)
+                parsed_pairs.append(pair)
 
     counts = count_all_occurrences(pdf_path, [b for b, _ in parsed_pairs])
     return [

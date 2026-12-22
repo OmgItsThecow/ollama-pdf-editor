@@ -57,6 +57,7 @@ class ModelsWorker(QThread):
 
 
 class ProposeWorker(QThread):
+    progress = Signal(int, int)
     finished_ok = Signal(list)
     failed = Signal(str)
 
@@ -74,6 +75,8 @@ class ProposeWorker(QThread):
                 instruction=self.instruction,
                 model=self.model,
                 host=self.host,
+                on_progress=lambda current, total: self.progress.emit(current, total),
+                should_cancel=self.isInterruptionRequested,
             )
             self.finished_ok.emit(reps)
         except Exception as exc:
@@ -298,6 +301,11 @@ class MainWindow(QMainWindow):
 
         self._propose_worker = ProposeWorker(
             self.input_pdf_path, instruction, model, host
+        )
+        self._propose_worker.progress.connect(
+            lambda current, total: self.statusBar().showMessage(
+                f"Analizando bloque {current} / {total} con {model}..."
+            )
         )
         self._propose_worker.finished_ok.connect(self._on_proposed_ok)
         self._propose_worker.failed.connect(self._on_proposed_failed)
