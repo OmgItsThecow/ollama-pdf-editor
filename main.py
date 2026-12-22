@@ -1,0 +1,448 @@
+"""Interfaz gráfica de escritorio para Linux (PySide6) — Editor de PDF con Ollama."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from pdf_editor import (
+    Replacement,
+    apply_replacements,
+    count_occurrences,
+    get_page_count,
+    list_ollama_models,
+    propose_replacements,
+    render_page_png,
+)
+
+
+class ModelsWorker(QThread):
+    loaded = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, host: str) -> None:
+        super().__init__()
+        self.host = host
+
+    def run(self) -> None:
+        try:
+            models = list_ollama_models(self.host)
+            self.loaded.emit(models)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class ProposeWorker(QThread):
+    finished_ok = Signal(list)
+    failed = Signal(str)
+
+    def __init__(self, pdf_path: str, instruction: str, model: str, host: str) -> None:
+        super().__init__()
+        self.pdf_path = pdf_path
+        self.instruction = instruction
+        self.model = model
+        self.host = host
+
+    def run(self) -> None:
+        try:
+            reps = propose_replacements(
+                pdf_path=self.pdf_path,
+                instruction=self.instruction,
+                model=self.model,
+                host=self.host,
+            )
+            self.finished_ok.emit(reps)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Ollama PDF Editor")
+        self.resize(1220, 780)
+
+        self.input_pdf_path: str | None = None
+        self.preview_pdf_path: str | None = None
+        self.current_page: int = 0
+        self.total_pages: int = 0
+        self.zoom: float = 1.35
+
+        self._models_worker: ModelsWorker | None = None
+        self._propose_worker: ProposeWorker | None = None
+
+        self._build_ui()
+        self._refresh_models()
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QHBoxLayout(central)
+        root_layout.setContentsMargins(10, 10, 10, 10)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        root_layout.addWidget(splitter)
+
+        # Panel izquierdo: controles
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 8, 0)
+        left_layout.setSpacing(10)
+
+        # 1. Archivo PDF
+        file_group = QGroupBox("1. Documento PDF")
+        file_layout = QHBoxLayout(file_group)
+        self.file_label = QLabel("Ningún archivo seleccionado")
+        self.file_label.setWordWrap(True)
+        btn_open = QPushButton("Abrir PDF...")
+        btn_open.clicked.connect(self._open_pdf)
+        file_layout.addWidget(self.file_label, 1)
+        file_layout.addWidget(btn_open)
+        left_layout.addWidget(file_group)
+
+        # 2. Configuración Ollama
+        ollama_group = QGroupBox("2. Modelo local de Ollama")
+        ollama_layout = QVBoxLayout(ollama_group)
+
+        host_row = QHBoxLayout()
+        host_row.addWidget(QLabel("Host:"))
+        self.host_input = QLineEdit("http://localhost:11434")
+        host_row.addWidget(self.host_input, 1)
+        ollama_layout.addLayout(host_row)
+
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("Modelo:"))
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setMinimumWidth(180)
+        self.btn_refresh_models = QPushButton("Actualizar")
+        self.btn_refresh_models.clicked.connect(self._refresh_models)
+        model_row.addWidget(self.model_combo, 1)
+        model_row.addWidget(self.btn_refresh_models)
+        ollama_layout.addLayout(model_row)
+        left_layout.addWidget(ollama_group)
+
+        # 3. Instrucción en lenguaje natural
+        prompt_group = QGroupBox("3. ¿Qué información deseas cambiar?")
+        prompt_layout = QVBoxLayout(prompt_group)
+        self.instruction_edit = QPlainTextEdit()
+        self.instruction_edit.setPlaceholderText(
+            "Ejemplo: Cambia el nombre 'Juan Pérez' por 'María López' y la fecha 2025 por 2026."
+        )
+        self.instruction_edit.setMaximumHeight(110)
+        self.btn_propose = QPushButton("Proponer cambios con Ollama")
+        self.btn_propose.clicked.connect(self._propose_changes)
+        prompt_layout.addWidget(self.instruction_edit)
+        prompt_layout.addWidget(self.btn_propose)
+        left_layout.addWidget(prompt_group)
+
+        # 4. Tabla de cambios propuestos
+        table_group = QGroupBox("4. Cambios a aplicar (puedes editarlos o desmarcarlos)")
+        table_layout = QVBoxLayout(table_group)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["Aplicar", "Buscar", "Reemplazar", "Coinc."])
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        table_layout.addWidget(self.table)
+
+        table_btn_row = QHBoxLayout()
+        btn_add_row = QPushButton("Añadir fila")
+        btn_add_row.clicked.connect(lambda: self._append_replacement(Replacement("", "", True, 0)))
+        btn_remove_row = QPushButton("Quitar fila")
+        btn_remove_row.clicked.connect(self._remove_selected_row)
+        table_btn_row.addWidget(btn_add_row)
+        table_btn_row.addWidget(btn_remove_row)
+        table_btn_row.addStretch()
+        table_layout.addLayout(table_btn_row)
+        left_layout.addWidget(table_group, 1)
+
+        # 5. Acciones finales
+        actions_row = QHBoxLayout()
+        self.btn_apply = QPushButton("Aplicar y previsualizar")
+        self.btn_apply.clicked.connect(self._apply_preview)
+        self.btn_save = QPushButton("Guardar PDF como...")
+        self.btn_save.clicked.connect(self._save_pdf)
+        self.btn_save.setEnabled(False)
+        actions_row.addWidget(self.btn_apply)
+        actions_row.addWidget(self.btn_save)
+        left_layout.addLayout(actions_row)
+
+        # Panel derecho: vista previa
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(8, 0, 0, 0)
+
+        nav_row = QHBoxLayout()
+        self.btn_prev = QPushButton("◀ Anterior")
+        self.btn_prev.clicked.connect(self._prev_page)
+        self.page_label = QLabel("Página 0 / 0")
+        self.btn_next = QPushButton("Siguiente ▶")
+        self.btn_next.clicked.connect(self._next_page)
+        btn_zoom_out = QPushButton("−")
+        btn_zoom_out.setFixedWidth(34)
+        btn_zoom_out.clicked.connect(lambda: self._change_zoom(-0.2))
+        btn_zoom_in = QPushButton("+")
+        btn_zoom_in.setFixedWidth(34)
+        btn_zoom_in.clicked.connect(lambda: self._change_zoom(0.2))
+
+        nav_row.addWidget(self.btn_prev)
+        nav_row.addWidget(self.page_label)
+        nav_row.addWidget(self.btn_next)
+        nav_row.addStretch()
+        nav_row.addWidget(QLabel("Zoom:"))
+        nav_row.addWidget(btn_zoom_out)
+        nav_row.addWidget(btn_zoom_in)
+        right_layout.addLayout(nav_row)
+
+        self.preview_label = QLabel("Abre un PDF para ver su vista previa aquí.")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.preview_label)
+        right_layout.addWidget(scroll, 1)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setSizes([520, 700])
+
+        self.statusBar().showMessage("Listo.")
+
+    def _refresh_models(self) -> None:
+        host = self.host_input.text().strip() or "http://localhost:11434"
+        self.btn_refresh_models.setEnabled(False)
+        self.statusBar().showMessage(f"Consultando modelos en {host}...")
+        self._models_worker = ModelsWorker(host)
+        self._models_worker.loaded.connect(self._on_models_loaded)
+        self._models_worker.failed.connect(self._on_models_failed)
+        self._models_worker.start()
+
+    def _on_models_loaded(self, models: list[str]) -> None:
+        self.btn_refresh_models.setEnabled(True)
+        current = self.model_combo.currentText()
+        self.model_combo.clear()
+        self.model_combo.addItems(models)
+        if current and current in models:
+            self.model_combo.setCurrentText(current)
+        elif models:
+            self.model_combo.setCurrentIndex(0)
+        self.statusBar().showMessage(f"{len(models)} modelo(s) detectado(s) en Ollama.")
+
+    def _on_models_failed(self, err: str) -> None:
+        self.btn_refresh_models.setEnabled(True)
+        self.statusBar().showMessage(f"No se pudo conectar con Ollama: {err}")
+
+    def _open_pdf(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Seleccionar archivo PDF", "", "Archivos PDF (*.pdf)"
+        )
+        if not path:
+            return
+        self._cleanup_preview()
+        self.input_pdf_path = path
+        self.preview_pdf_path = None
+        self.current_page = 0
+        self.total_pages = get_page_count(path)
+        self.file_label.setText(os.path.basename(path))
+        self.btn_save.setEnabled(False)
+        self._render_current_page()
+        self.statusBar().showMessage(f"PDF cargado: {path} ({self.total_pages} págs.)")
+
+    def _propose_changes(self) -> None:
+        if not self.input_pdf_path:
+            QMessageBox.warning(self, "Falta PDF", "Primero abre un archivo PDF.")
+            return
+        instruction = self.instruction_edit.toPlainText().strip()
+        if not instruction:
+            QMessageBox.warning(
+                self, "Falta instrucción", "Describe qué información quieres cambiar."
+            )
+            return
+        model = self.model_combo.currentText().strip()
+        if not model:
+            QMessageBox.warning(
+                self, "Falta modelo", "Selecciona o escribe un modelo de Ollama."
+            )
+            return
+
+        host = self.host_input.text().strip() or "http://localhost:11434"
+        self.btn_propose.setEnabled(False)
+        self.btn_apply.setEnabled(False)
+        self.statusBar().showMessage(f"Consultando a {model}...")
+
+        self._propose_worker = ProposeWorker(
+            self.input_pdf_path, instruction, model, host
+        )
+        self._propose_worker.finished_ok.connect(self._on_proposed_ok)
+        self._propose_worker.failed.connect(self._on_proposed_failed)
+        self._propose_worker.start()
+
+    def _on_proposed_ok(self, replacements: list[Replacement]) -> None:
+        self.btn_propose.setEnabled(True)
+        self.btn_apply.setEnabled(True)
+        self.table.setRowCount(0)
+        for rep in replacements:
+            self._append_replacement(rep)
+        self.statusBar().showMessage(
+            f"Ollama propuso {len(replacements)} cambio(s). Revísalos y pulsa 'Aplicar y previsualizar'."
+        )
+
+    def _on_proposed_failed(self, err: str) -> None:
+        self.btn_propose.setEnabled(True)
+        self.btn_apply.setEnabled(True)
+        self.statusBar().showMessage("Error al consultar Ollama.")
+        QMessageBox.critical(self, "Error de Ollama", f"No se pudo obtener respuesta:\n{err}")
+
+    def _append_replacement(self, rep: Replacement) -> None:
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+
+        chk = QTableWidgetItem()
+        chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        chk.setCheckState(Qt.CheckState.Checked if rep.enabled else Qt.CheckState.Unchecked)
+        self.table.setItem(row, 0, chk)
+
+        self.table.setItem(row, 1, QTableWidgetItem(rep.buscar))
+        self.table.setItem(row, 2, QTableWidgetItem(rep.reemplazar))
+
+        occ_item = QTableWidgetItem(str(rep.occurrences))
+        occ_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        occ_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.table.setItem(row, 3, occ_item)
+
+    def _remove_selected_row(self) -> None:
+        row = self.table.currentRow()
+        if row >= 0:
+            self.table.removeRow(row)
+
+    def _collect_replacements(self) -> list[Replacement]:
+        reps: list[Replacement] = []
+        for row in range(self.table.rowCount()):
+            chk = self.table.item(row, 0)
+            buscar_item = self.table.item(row, 1)
+            reemplazar_item = self.table.item(row, 2)
+            buscar = buscar_item.text() if buscar_item else ""
+            reemplazar = reemplazar_item.text() if reemplazar_item else ""
+            enabled = chk is not None and chk.checkState() == Qt.CheckState.Checked
+            occ = count_occurrences(self.input_pdf_path, buscar) if self.input_pdf_path else 0
+            occ_item = self.table.item(row, 3)
+            if occ_item:
+                occ_item.setText(str(occ))
+            reps.append(Replacement(buscar=buscar, reemplazar=reemplazar, enabled=enabled, occurrences=occ))
+        return reps
+
+    def _apply_preview(self) -> None:
+        if not self.input_pdf_path:
+            return
+        reps = self._collect_replacements()
+        if not any(r.enabled and r.buscar for r in reps):
+            QMessageBox.information(
+                self, "Sin cambios", "No hay reemplazos activos para aplicar."
+            )
+            return
+
+        try:
+            self._cleanup_preview()
+            preview_path, count = apply_replacements(self.input_pdf_path, reps, output_path=None)
+            self.preview_pdf_path = preview_path
+            self.btn_save.setEnabled(True)
+            self._render_current_page()
+            self.statusBar().showMessage(
+                f"Se reemplazaron {count} coincidencia(s). Revisa la vista previa antes de guardar."
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Error al editar PDF", str(exc))
+
+    def _save_pdf(self) -> None:
+        if not self.preview_pdf_path:
+            return
+        default_dir = os.path.dirname(self.input_pdf_path) if self.input_pdf_path else ""
+        base = os.path.splitext(os.path.basename(self.input_pdf_path or "documento.pdf"))[0]
+        suggested = os.path.join(default_dir, f"{base}_editado.pdf")
+
+        dest, _ = QFileDialog.getSaveFileName(
+            self, "Guardar PDF editado", suggested, "Archivos PDF (*.pdf)"
+        )
+        if not dest:
+            return
+        try:
+            shutil.copyfile(self.preview_pdf_path, dest)
+            self.statusBar().showMessage(f"PDF guardado en: {dest}")
+            QMessageBox.information(self, "Guardado", f"Archivo guardado correctamente en:\n{dest}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Error al guardar", str(exc))
+
+    def _render_current_page(self) -> None:
+        path = self.preview_pdf_path or self.input_pdf_path
+        if not path or self.total_pages <= 0:
+            return
+        png_bytes = render_page_png(path, self.current_page, zoom=self.zoom)
+        pix = QPixmap()
+        pix.loadFromData(png_bytes, "PNG")
+        self.preview_label.setPixmap(pix)
+        self.page_label.setText(f"Página {self.current_page + 1} / {self.total_pages}")
+        self.btn_prev.setEnabled(self.current_page > 0)
+        self.btn_next.setEnabled(self.current_page < self.total_pages - 1)
+
+    def _prev_page(self) -> None:
+        if self.current_page > 0:
+            self.current_page -= 1
+            self._render_current_page()
+
+    def _next_page(self) -> None:
+        if self.current_page < self.total_pages - 1:
+            self.current_page += 1
+            self._render_current_page()
+
+    def _change_zoom(self, delta: float) -> None:
+        self.zoom = max(0.6, min(3.0, self.zoom + delta))
+        self._render_current_page()
+
+    def _cleanup_preview(self) -> None:
+        if self.preview_pdf_path and os.path.exists(self.preview_pdf_path):
+            try:
+                os.remove(self.preview_pdf_path)
+            except OSError:
+                pass
+        self.preview_pdf_path = None
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._cleanup_preview()
+        super().closeEvent(event)
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
