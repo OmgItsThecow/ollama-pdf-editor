@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 from pdf_editor import (
     Replacement,
     apply_replacements,
-    count_occurrences,
+    count_all_occurrences,
     get_page_count,
     list_ollama_models,
     propose_replacements,
@@ -342,7 +342,7 @@ class MainWindow(QMainWindow):
             self.table.removeRow(row)
 
     def _collect_replacements(self) -> list[Replacement]:
-        reps: list[Replacement] = []
+        rows_data: list[tuple[int, bool, str, str]] = []
         for row in range(self.table.rowCount()):
             chk = self.table.item(row, 0)
             buscar_item = self.table.item(row, 1)
@@ -350,11 +350,22 @@ class MainWindow(QMainWindow):
             buscar = buscar_item.text() if buscar_item else ""
             reemplazar = reemplazar_item.text() if reemplazar_item else ""
             enabled = chk is not None and chk.checkState() == Qt.CheckState.Checked
-            occ = count_occurrences(self.input_pdf_path, buscar) if self.input_pdf_path else 0
+            rows_data.append((row, enabled, buscar, reemplazar))
+
+        counts = (
+            count_all_occurrences(self.input_pdf_path, [b for _, _, b, _ in rows_data])
+            if self.input_pdf_path
+            else [0] * len(rows_data)
+        )
+
+        reps: list[Replacement] = []
+        for (row, enabled, buscar, reemplazar), occ in zip(rows_data, counts):
             occ_item = self.table.item(row, 3)
             if occ_item:
                 occ_item.setText(str(occ))
-            reps.append(Replacement(buscar=buscar, reemplazar=reemplazar, enabled=enabled, occurrences=occ))
+            reps.append(
+                Replacement(buscar=buscar, reemplazar=reemplazar, enabled=enabled, occurrences=occ)
+            )
         return reps
 
     def _apply_preview(self) -> None:
@@ -433,6 +444,12 @@ class MainWindow(QMainWindow):
         self.preview_pdf_path = None
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        for worker in (self._models_worker, self._propose_worker):
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                if not worker.wait(1500):
+                    worker.terminate()
+                    worker.wait(500)
         self._cleanup_preview()
         super().closeEvent(event)
 

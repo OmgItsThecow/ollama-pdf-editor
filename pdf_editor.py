@@ -55,11 +55,20 @@ def count_occurrences(pdf_path: str, text: str) -> int:
     """Cuenta cuántas veces aparece un texto en el PDF."""
     if not text:
         return 0
-    total = 0
+    return count_all_occurrences(pdf_path, [text])[0]
+
+
+def count_all_occurrences(pdf_path: str, terms: list[str]) -> list[int]:
+    """Cuenta ocurrencias de múltiples términos abriendo el PDF una sola vez."""
+    if not terms:
+        return []
+    counts = [0] * len(terms)
     with fitz.open(pdf_path) as doc:
         for page in doc:
-            total += len(page.search_for(text))
-    return total
+            for idx, text in enumerate(terms):
+                if text:
+                    counts[idx] += len(page.search_for(text))
+    return counts
 
 
 def get_page_count(pdf_path: str) -> int:
@@ -112,28 +121,39 @@ def propose_replacements(
     )
 
     content = response["message"]["content"]
-    data: dict[str, Any] = json.loads(content)
-    raw_items = data.get("reemplazos", [])
+    try:
+        data: Any = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Ollama devolvió una respuesta que no es JSON válido: {exc}"
+        ) from exc
 
-    results: list[Replacement] = []
+    if not isinstance(data, dict):
+        raise ValueError("La respuesta JSON de Ollama debe ser un objeto con la clave 'reemplazos'.")
+
+    raw_items = data.get("reemplazos", [])
+    if not isinstance(raw_items, list):
+        raise ValueError("La clave 'reemplazos' en la respuesta de Ollama debe ser una lista.")
+
+    parsed_pairs: list[tuple[str, str]] = []
     for item in raw_items:
         if not isinstance(item, dict):
             continue
         buscar = str(item.get("buscar", "")).strip()
         reemplazar = str(item.get("reemplazar", ""))
-        if not buscar:
-            continue
-        occ = count_occurrences(pdf_path, buscar)
-        results.append(
-            Replacement(
-                buscar=buscar,
-                reemplazar=reemplazar,
-                enabled=occ > 0,
-                occurrences=occ,
-            )
-        )
+        if buscar:
+            parsed_pairs.append((buscar, reemplazar))
 
-    return results
+    counts = count_all_occurrences(pdf_path, [b for b, _ in parsed_pairs])
+    return [
+        Replacement(
+            buscar=buscar,
+            reemplazar=reemplazar,
+            enabled=occ > 0,
+            occurrences=occ,
+        )
+        for (buscar, reemplazar), occ in zip(parsed_pairs, counts)
+    ]
 
 
 def _detect_span_style(page: fitz.Page, rect: fitz.Rect) -> tuple[float, tuple[float, float, float]]:
@@ -166,9 +186,15 @@ def apply_replacements(
     """Aplica los reemplazos habilitados sobre el PDF y guarda el resultado.
 
     Si output_path es None, crea un archivo temporal para previsualización.
+    Prioriza los términos más largos y evita superponer texto si dos reglas
+    coinciden con la misma área.
     Devuelve (ruta_guardada, cantidad_total_de_ocurrencias_reemplazadas).
     """
-    active = [r for r in replacements if r.enabled and r.buscar]
+    active = sorted(
+        (r for r in replacements if r.enabled and r.buscar),
+        key=lambda r: len(r.buscar),
+        reverse=True,
+    )
 
     if output_path is None:
         fd, output_path = tempfile.mkstemp(prefix="ollama_pdf_", suffix=".pdf")
@@ -177,13 +203,17 @@ def apply_replacements(
     total_applied = 0
     with fitz.open(input_path) as doc:
         for page in doc:
-            # Recopilar todas las coincidencias y estilos antes de redactar la página
+            # Recopilar coincidencias y estilos evitando áreas superpuestas
             pending: list[tuple[fitz.Rect, str, float, tuple[float, float, float]]] = []
+            reserved_rects: list[fitz.Rect] = []
             for rep in active:
                 areas = page.search_for(rep.buscar)
                 for rect in areas:
+                    if any(rect.intersects(other) for other in reserved_rects):
+                        continue
                     fontsize, color = _detect_span_style(page, rect)
                     pending.append((rect, rep.reemplazar, fontsize, color))
+                    reserved_rects.append(rect)
 
             if not pending:
                 continue

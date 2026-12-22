@@ -11,6 +11,7 @@ import fitz  # PyMuPDF
 from pdf_editor import (
     Replacement,
     apply_replacements,
+    count_all_occurrences,
     count_occurrences,
     extract_pdf_text,
     get_page_count,
@@ -48,6 +49,12 @@ class TestPdfEditor(unittest.TestCase):
         self.assertEqual(count_occurrences(self.input_pdf, "2025"), 1)
         self.assertEqual(count_occurrences(self.input_pdf, "NoExiste"), 0)
 
+    def test_count_all_occurrences(self) -> None:
+        counts = count_all_occurrences(
+            self.input_pdf, ["Juan Perez", "2025", "", "NoExiste"]
+        )
+        self.assertEqual(counts, [2, 1, 0, 0])
+
     def test_render_page_png(self) -> None:
         png = render_page_png(self.input_pdf, 0, zoom=1.0)
         self.assertTrue(png.startswith(b"\x89PNG"))
@@ -68,6 +75,19 @@ class TestPdfEditor(unittest.TestCase):
         self.assertIn("Contrato", new_text)
         self.assertNotIn("Juan Perez", new_text)
         self.assertNotIn("IGNORAR", new_text)
+
+    def test_apply_overlapping_replacements_prefers_longer_match(self) -> None:
+        reps = [
+            Replacement(buscar="Juan", reemplazar="Carlos", enabled=True),
+            Replacement(buscar="Juan Perez", reemplazar="Maria Lopez", enabled=True),
+        ]
+        _, total = apply_replacements(self.input_pdf, reps, self.output_pdf)
+        self.assertEqual(total, 2)
+
+        new_text = extract_pdf_text(self.output_pdf)
+        self.assertIn("Maria Lopez", new_text)
+        self.assertNotIn("Carlos", new_text)
+        self.assertNotIn("Juan Perez", new_text)
 
 
 if __name__ == "__main__":
