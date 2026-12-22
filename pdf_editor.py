@@ -282,7 +282,7 @@ def propose_replacements(
     ]
 
 
-def _rects_overlap_significantly(a: pymupdf.Rect, b: pymupdf.Rect, threshold: float = 0.15) -> bool:
+def _rects_overlap_significantly(a: pymupdf.Rect, b: pymupdf.Rect, threshold: float = 0.5) -> bool:
     """Devuelve True si dos rectángulos se solapan más allá de un umbral relativo."""
     inter = a & b
     if inter.is_empty:
