@@ -9,8 +9,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-import fitz  # PyMuPDF
 import ollama
+import pymupdf
+
+
+class OperationCancelledError(Exception):
+    """Se lanza cuando el usuario cancela un análisis en curso."""
 
 
 @dataclass
@@ -23,9 +27,37 @@ class Replacement:
     occurrences: int = 0
 
 
-def list_ollama_models(host: str = "http://localhost:11434") -> list[str]:
+def _coerce_text(value: Any) -> str:
+    """Convierte valores JSON a cadena tratando null/None como texto vacío."""
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _extract_message_content(response: Any) -> str:
+    """Extrae el contenido textual de la respuesta de Ollama (dict u objeto)."""
+    message = None
+    if isinstance(response, dict):
+        message = response.get("message")
+    else:
+        message = getattr(response, "message", None)
+
+    if isinstance(message, dict):
+        content = message.get("content")
+    else:
+        content = getattr(message, "content", None)
+
+    if not isinstance(content, str):
+        raise ValueError("La respuesta de Ollama no contiene texto en message.content.")
+    return content
+
+
+def list_ollama_models(
+    host: str = "http://localhost:11434",
+    timeout: float = 15.0,
+) -> list[str]:
     """Obtiene la lista de modelos instalados en el servidor de Ollama."""
-    client = ollama.Client(host=host)
+    client = ollama.Client(host=host, timeout=timeout)
     response = client.list()
     models: list[str] = []
 
@@ -44,17 +76,25 @@ def list_ollama_models(host: str = "http://localhost:11434") -> list[str]:
 
 
 def extract_pdf_pages(pdf_path: str) -> list[str]:
-    """Extrae el texto de cada página del PDF como una lista de cadenas."""
-    with fitz.open(pdf_path) as doc:
-        return [
-            f"--- Página {idx} ---\n{page.get_text('text')}"
-            for idx, page in enumerate(doc, start=1)
-        ]
+    """Extrae el texto de cada página del PDF.
+
+    Las páginas vacías o solo con imágenes devuelven una cadena vacía para
+    no generar llamadas innecesarias al modelo local.
+    """
+    with pymupdf.open(pdf_path) as doc:
+        pages: list[str] = []
+        for idx, page in enumerate(doc, start=1):
+            raw_text = page.get_text("text")
+            if raw_text.strip():
+                pages.append(f"--- Página {idx} ---\n{raw_text}")
+            else:
+                pages.append("")
+        return pages
 
 
 def extract_pdf_text(pdf_path: str) -> str:
     """Extrae el texto completo de un archivo PDF."""
-    return "\n\n".join(extract_pdf_pages(pdf_path))
+    return "\n\n".join(page for page in extract_pdf_pages(pdf_path) if page.strip())
 
 
 def build_page_chunks(pages: list[str], max_chars: int = 6000) -> list[str]:
@@ -115,7 +155,7 @@ def count_all_occurrences(pdf_path: str, terms: list[str]) -> list[int]:
     if not terms:
         return []
     counts = [0] * len(terms)
-    with fitz.open(pdf_path) as doc:
+    with pymupdf.open(pdf_path) as doc:
         for page in doc:
             for idx, text in enumerate(terms):
                 if text:
@@ -125,16 +165,20 @@ def count_all_occurrences(pdf_path: str, terms: list[str]) -> list[int]:
 
 def get_page_count(pdf_path: str) -> int:
     """Devuelve el número total de páginas de un PDF."""
-    with fitz.open(pdf_path) as doc:
+    with pymupdf.open(pdf_path) as doc:
         return len(doc)
 
 
 def render_page_png(pdf_path: str, page_index: int, zoom: float = 1.4) -> bytes:
     """Renderiza una página del PDF como bytes PNG para mostrarla en la UI."""
-    with fitz.open(pdf_path) as doc:
+    if zoom <= 0:
+        raise ValueError("zoom debe ser mayor que 0.")
+    with pymupdf.open(pdf_path) as doc:
+        if len(doc) == 0:
+            raise ValueError("El PDF no contiene páginas.")
         page_index = max(0, min(page_index, len(doc) - 1))
         page = doc[page_index]
-        matrix = fitz.Matrix(zoom, zoom)
+        matrix = pymupdf.Matrix(zoom, zoom)
         pix = page.get_pixmap(matrix=matrix, alpha=False)
         return pix.tobytes("png")
 
@@ -146,6 +190,7 @@ def propose_replacements(
     host: str = "http://localhost:11434",
     max_chars: int = 6000,
     num_ctx: int = 4096,
+    timeout: float = 120.0,
     on_progress: Callable[[int, int], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> list[Replacement]:
@@ -160,19 +205,19 @@ def propose_replacements(
         "Tu única tarea es devolver un objeto JSON válido con los reemplazos exactos "
         "que deben hacerse en el fragmento del PDF según la instrucción del usuario. "
         "El campo 'buscar' debe coincidir EXACTAMENTE con una cadena que exista en el texto. "
-        "Si en este fragmento no hay nada que cambiar, devuelve {\"reemplazos\": []}. "
+        "Si se debe borrar texto, usa cadena vacía \"\" en 'reemplazar'. "
+        'Si en este fragmento no hay nada que cambiar, devuelve {"reemplazos": []}. '
         "No incluyas explicaciones ni texto fuera del JSON. "
         'Formato requerido: {"reemplazos": [{"buscar": "texto exacto actual", "reemplazar": "texto nuevo"}]}'
     )
 
-    client = ollama.Client(host=host)
-    seen: set[tuple[str, str]] = set()
-    parsed_pairs: list[tuple[str, str]] = []
+    client = ollama.Client(host=host, timeout=timeout)
+    parsed_by_buscar: dict[str, str] = {}
     total_chunks = len(chunks)
 
     for idx, chunk_text in enumerate(chunks, start=1):
         if should_cancel is not None and should_cancel():
-            break
+            raise OperationCancelledError("Operación cancelada por el usuario.")
         if on_progress is not None:
             on_progress(idx, total_chunks)
 
@@ -191,7 +236,10 @@ def propose_replacements(
             options={"num_ctx": num_ctx},
         )
 
-        content = response["message"]["content"]
+        if should_cancel is not None and should_cancel():
+            raise OperationCancelledError("Operación cancelada por el usuario.")
+
+        content = _extract_message_content(response)
         try:
             data: Any = json.loads(content)
         except json.JSONDecodeError as exc:
@@ -213,13 +261,15 @@ def propose_replacements(
         for item in raw_items:
             if not isinstance(item, dict):
                 continue
-            buscar = str(item.get("buscar", "")).strip()
-            reemplazar = str(item.get("reemplazar", ""))
-            pair = (buscar, reemplazar)
-            if buscar and pair not in seen:
-                seen.add(pair)
-                parsed_pairs.append(pair)
+            buscar = _coerce_text(item.get("buscar")).strip()
+            reemplazar = _coerce_text(item.get("reemplazar"))
+            if not buscar or buscar == reemplazar:
+                continue
+            # Conservar la primera propuesta para evitar reglas duplicadas/en conflicto
+            if buscar not in parsed_by_buscar:
+                parsed_by_buscar[buscar] = reemplazar
 
+    parsed_pairs = list(parsed_by_buscar.items())
     counts = count_all_occurrences(pdf_path, [b for b, _ in parsed_pairs])
     return [
         Replacement(
@@ -232,26 +282,46 @@ def propose_replacements(
     ]
 
 
-def _detect_span_style(page: fitz.Page, rect: fitz.Rect) -> tuple[float, tuple[float, float, float]]:
-    """Intenta estimar tamaño de fuente y color RGB del texto dentro de un rectángulo."""
+def _rects_overlap_significantly(a: pymupdf.Rect, b: pymupdf.Rect, threshold: float = 0.15) -> bool:
+    """Devuelve True si dos rectángulos se solapan más allá de un umbral relativo."""
+    inter = a & b
+    if inter.is_empty:
+        return False
+    min_area = min(a.get_area(), b.get_area())
+    if min_area <= 0:
+        return False
+    return (inter.get_area() / min_area) > threshold
+
+
+def _detect_span_style(
+    page: pymupdf.Page, rect: pymupdf.Rect
+) -> tuple[float, tuple[float, float, float]]:
+    """Estima tamaño de fuente y color RGB del span con mayor solapamiento en rect."""
     default_size = max(rect.height * 0.75, 6.0)
     default_color = (0.0, 0.0, 0.0)
+
+    best_area = 0.0
+    best_style = (default_size, default_color)
 
     try:
         info = page.get_text("dict", clip=rect)
         for block in info.get("blocks", []):
             for line in block.get("lines", []):
                 for span in line.get("spans", []):
-                    size = float(span.get("size", default_size))
-                    raw_color = int(span.get("color", 0))
-                    r = ((raw_color >> 16) & 255) / 255.0
-                    g = ((raw_color >> 8) & 255) / 255.0
-                    b = (raw_color & 255) / 255.0
-                    return size, (r, g, b)
+                    bbox = pymupdf.Rect(span.get("bbox", rect))
+                    area = (bbox & rect).get_area()
+                    if area > best_area:
+                        best_area = area
+                        size = float(span.get("size", default_size))
+                        raw_color = int(span.get("color", 0))
+                        r = ((raw_color >> 16) & 255) / 255.0
+                        g = ((raw_color >> 8) & 255) / 255.0
+                        b = (raw_color & 255) / 255.0
+                        best_style = (size, (r, g, b))
     except Exception:
         pass
 
-    return default_size, default_color
+    return best_style
 
 
 def apply_replacements(
@@ -262,53 +332,66 @@ def apply_replacements(
     """Aplica los reemplazos habilitados sobre el PDF y guarda el resultado.
 
     Si output_path es None, crea un archivo temporal para previsualización.
-    Prioriza los términos más largos y evita superponer texto si dos reglas
-    coinciden con la misma área.
+    Prioriza los términos más largos, omite reemplazos idénticos, evita
+    superponer texto si dos reglas coinciden con la misma área y preserva
+    imágenes/fondos subyacentes.
     Devuelve (ruta_guardada, cantidad_total_de_ocurrencias_reemplazadas).
     """
     active = sorted(
-        (r for r in replacements if r.enabled and r.buscar),
+        (r for r in replacements if r.enabled and r.buscar and r.buscar != r.reemplazar),
         key=lambda r: len(r.buscar),
         reverse=True,
     )
 
+    created_temp = False
     if output_path is None:
         fd, output_path = tempfile.mkstemp(prefix="ollama_pdf_", suffix=".pdf")
         os.close(fd)
+        created_temp = True
+    elif os.path.abspath(output_path) == os.path.abspath(input_path):
+        raise ValueError("La ruta de salida no puede ser igual al PDF de entrada.")
 
     total_applied = 0
-    with fitz.open(input_path) as doc:
-        for page in doc:
-            # Recopilar coincidencias y estilos evitando áreas superpuestas
-            pending: list[tuple[fitz.Rect, str, float, tuple[float, float, float]]] = []
-            reserved_rects: list[fitz.Rect] = []
-            for rep in active:
-                areas = page.search_for(rep.buscar)
-                for rect in areas:
-                    if any(rect.intersects(other) for other in reserved_rects):
-                        continue
-                    fontsize, color = _detect_span_style(page, rect)
-                    pending.append((rect, rep.reemplazar, fontsize, color))
-                    reserved_rects.append(rect)
+    try:
+        with pymupdf.open(input_path) as doc:
+            for page in doc:
+                pending: list[tuple[pymupdf.Rect, str, float, tuple[float, float, float]]] = []
+                reserved_rects: list[pymupdf.Rect] = []
+                for rep in active:
+                    areas = page.search_for(rep.buscar)
+                    for rect in areas:
+                        if any(_rects_overlap_significantly(rect, other) for other in reserved_rects):
+                            continue
+                        fontsize, color = _detect_span_style(page, rect)
+                        pending.append((rect, rep.reemplazar, fontsize, color))
+                        reserved_rects.append(rect)
 
-            if not pending:
-                continue
+                if not pending:
+                    continue
 
-            for rect, _, _, _ in pending:
-                page.add_redact_annot(rect, fill=(1, 1, 1))
-            page.apply_redactions()
+                for rect, _, _, _ in pending:
+                    page.add_redact_annot(rect, fill=(1, 1, 1))
+                # No eliminar imágenes/logotipos/sellos que estén debajo del texto
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
 
-            for rect, new_text, fontsize, color in pending:
-                if new_text:
-                    baseline_y = rect.y1 - max(rect.height * 0.18, 1.0)
-                    page.insert_text(
-                        (rect.x0, baseline_y),
-                        new_text,
-                        fontsize=fontsize,
-                        color=color,
-                    )
-                total_applied += 1
+                for rect, new_text, fontsize, color in pending:
+                    if new_text:
+                        baseline_y = rect.y1 - max(rect.height * 0.18, 1.0)
+                        page.insert_text(
+                            (rect.x0, baseline_y),
+                            new_text,
+                            fontsize=fontsize,
+                            color=color,
+                        )
+                    total_applied += 1
 
-        doc.save(output_path, deflate=True, garbage=3)
+            doc.save(output_path, deflate=True, garbage=3)
+    except Exception:
+        if created_temp and os.path.exists(output_path):
+            try:
+                os.remove(output_path)
+            except OSError:
+                pass
+        raise
 
     return output_path, total_applied
